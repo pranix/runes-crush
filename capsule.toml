@@ -1,0 +1,16 @@
+[capsule]
+name        = "runes"
+version     = "0.1.0"
+description = "Pure-Crush rune streams: parse, check, and run read-only code runes (nixpt/code-runes grammar) from Crush programs."
+entry       = "src/runes.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = ["fs.exists", "fs.is_file", "fs.list", "fs.read"]
+optional = []
+
+[[dependencies]]
+name = "text"
+git = "https://github.com/pranix/text-crush"
+tag = "v0.1.0"

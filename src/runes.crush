@@ -1,0 +1,1285 @@
+// runes.crush — pure-Crush rune streams: parse, check, and run the
+// read-only code runes of nixpt/code-runes v0.2.0 from Crush programs.
+//
+//   import runes { runes_parse, runes_check, runes_run }
+//
+//   let out = runes_run("[DEF:symbol=parse_line]\n[GREP:pattern=TODO]", ".")
+//   print(out)
+//
+// Grammar tables below are transcribed from `code-runes spec --json`
+// (code-runes v0.2.0): 11 core intents (text values, untyped) and 10
+// code-pack intents (token values, typed). Output format and error
+// wording mirror upstream `code-runes run` / `check` where practical;
+// divergences are listed in README.md.
+//
+// Capabilities: --fs: fs.exists, fs.is_file, fs.list, fs.read.
+// Paths given to runes_run are relative to its `root` argument, which
+// is itself relative to the --fs-root sandbox the program runs under.
+// A failed capability call is fatal in Crush 0.13.0 (try/catch does
+// not catch it), so every fs call here is guarded: existence and
+// file-ness are checked before reading, and known binary extensions
+// are refused without reading (fs.read of non-UTF-8 would abort the
+// whole program instead of erroring one rune).
+
+import text { regex_compile, regex_search }
+
+// ---------------------------------------------------------------------------
+// Small string helpers (byte-indexed where ASCII, char-aware where needed)
+// ---------------------------------------------------------------------------
+
+fn nl() {
+    return str.chr(10)
+}
+
+fn tab() {
+    return str.chr(9)
+}
+
+// Tuple returns go through push-built arrays: bare mixed-shape literals
+// trip the type checker's return-type merging on 0.13.0.
+fn tup2(a, b) {
+    let r = []
+    r.push(a)
+    r.push(b)
+    return r
+}
+
+fn any_val(x) {
+    return x
+}
+
+fn tup3(a, b, c) {
+    let r = []
+    r.push(a)
+    r.push(b)
+    r.push(c)
+    return r
+}
+
+fn is_digit_ch(ch) {
+    let c = conv.ord(ch)
+    return c >= 48 && c <= 57
+}
+
+fn is_alpha_ch(ch) {
+    let c = conv.ord(ch)
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_word_ch(ch) {
+    return is_alpha_ch(ch) || is_digit_ch(ch) || ch == "_"
+}
+
+fn is_space_ch(ch) {
+    return ch == " " || ch == tab() || ch == str.chr(13)
+}
+
+fn starts_with(s, prefix) {
+    if len(s) < len(prefix) { return false }
+    return str.substring(s, 0, len(prefix)) == prefix
+}
+
+fn ends_with(s, suffix) {
+    if len(s) < len(suffix) { return false }
+    return str.substring(s, len(s) - len(suffix), len(s)) == suffix
+}
+
+fn trim_start_ws(s) {
+    let i = 0
+    while i < len(s) && is_space_ch(str.char_at(s, i)) {
+        i = i + 1
+    }
+    if i == 0 { return s }
+    return str.substring(s, i, len(s))
+}
+
+fn trim_end_ws(s) {
+    let n = len(s)
+    while n > 0 && is_space_ch(str.char_at(s, n - 1)) {
+        n = n - 1
+    }
+    if n == len(s) { return s }
+    return str.substring(s, 0, n)
+}
+
+fn trim_ws(s) {
+    return trim_end_ws(trim_start_ws(s))
+}
+
+// Split on a literal separator (byte search; separator is ASCII here).
+fn split_on(s, sep) {
+    let parts = []
+    let rest = s
+    while true {
+        let i = str.index_of(rest, sep)
+        if i < 0 {
+            parts.push(rest)
+            break
+        }
+        parts.push(str.substring(rest, 0, i))
+        rest = str.substring(rest, i + len(sep), len(rest))
+    }
+    return parts
+}
+
+fn join_with(parts, sep) {
+    let out = ""
+    let i = 0
+    while i < len(parts) {
+        if i > 0 { out = out + sep }
+        out = out + parts[i]
+        i = i + 1
+    }
+    return out
+}
+
+// Lines of a text: split on \n, drop the empty tail after a final \n,
+// strip one trailing \r per line (upstream str::lines semantics).
+fn lines_of(text) {
+    if len(text) == 0 { return [] }
+    let parts = split_on(text, nl())
+    if ends_with(text, nl()) {
+        let trimmed = []
+        let i = 0
+        while i < len(parts) - 1 {
+            trimmed.push(parts[i])
+            i = i + 1
+        }
+        parts = trimmed
+    }
+    let out = []
+    let i = 0
+    while i < len(parts) {
+        let line = parts[i]
+        if ends_with(line, str.chr(13)) {
+            line = str.substring(line, 0, len(line) - 1)
+        }
+        out.push(line)
+        i = i + 1
+    }
+    return out
+}
+
+fn has_str(arr, target) {
+    let i = 0
+    while i < len(arr) {
+        if arr[i] == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn parse_uint(s) {
+    if len(s) == 0 { return -1 }
+    let n = 0
+    let i = 0
+    while i < len(s) {
+        let ch = str.char_at(s, i)
+        if !is_digit_ch(ch) { return -1 }
+        n = n * 10 + (conv.ord(ch) - 48)
+        if n > 1000000000 { return n }
+        i = i + 1
+    }
+    return n
+}
+
+fn quote(s) {
+    return str.chr(34) + s + str.chr(34)
+}
+
+// Clip a result line the upstream way: trim trailing whitespace, then
+// at most 200 units. Upstream clips at 200 bytes on a char boundary;
+// this clips at 200 chars (identical for ASCII).
+fn clip_line(line) {
+    let t = trim_end_ws(line)
+    let out = ""
+    let i = 0
+    while i < 200 {
+        let ch = str.char_at(t, i)
+        if ch == "" { break }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Grammar table (from `code-runes spec --json`, v0.2.0)
+// spec  = [intent, role, pack, fields]
+// field = [key-or-stem, kind, required-or-min, plural, is_list]
+// kind  = any | bool | path | span | enum:a/b/c | int:min-max
+// ---------------------------------------------------------------------------
+
+fn grammar() {
+    let specs = []
+    specs.push(["SEARCH", "cognitive", "core", [["target", "any", 1, "", 0], ["constraint", "any", 0, "", 0]]])
+    specs.push(["PLAN", "cognitive", "core", [["goal", "any", 1, "", 0], ["step", "any", 0, "steps", 1]]])
+    specs.push(["REASON", "cognitive", "core", [["method", "any", 1, "", 0], ["premise", "any", 0, "premise", 1]]])
+    specs.push(["COMPARE", "cognitive", "core", [["subject", "any", 0, "subjects", 1], ["criterion", "any", 0, "criteria", 1]]])
+    specs.push(["VERIFY", "cognitive", "core", [["claim", "any", 1, "", 0], ["evidence", "any", 0, "evidence", 1]]])
+    specs.push(["REFLECT", "cognitive", "core", [["subject", "any", 1, "", 0], ["question", "any", 1, "", 0]]])
+    specs.push(["RECALL", "cognitive", "core", [["key", "any", 1, "", 0], ["context", "any", 0, "", 0]]])
+    specs.push(["CREATE", "cognitive", "core", [["pattern", "any", 1, "", 0], ["constraint", "any", 0, "constraints", 1]]])
+    specs.push(["EXECUTE", "cognitive", "core", [["task", "any", 1, "", 0], ["async", "bool", 1, "", 0]]])
+    specs.push(["ASK", "cognitive", "core", [["question", "any", 1, "", 0], ["scope", "any", 0, "", 0]]])
+    specs.push(["SUMMARIZE", "cognitive", "core", [["input", "any", 0, "inputs", 1], ["focus", "any", 0, "", 0]]])
+    specs.push(["READ", "read", "code", [["span", "span", 1, "spans", 1]]])
+    specs.push(["GREP", "read", "code", [["pattern", "any", 1, "", 0], ["glob", "any", 0, "", 0], ["scope", "path", 0, "", 0], ["max", "int:1-1000", 0, "", 0]]])
+    specs.push(["DEF", "read", "code", [["symbol", "any", 1, "", 0], ["kind", "enum:fn/struct/enum/trait/type/const/static/mod/macro/class/def/function/interface", 0, "", 0], ["scope", "path", 0, "", 0]]])
+    specs.push(["REFS", "read", "code", [["symbol", "any", 1, "", 0], ["scope", "path", 0, "", 0], ["max", "int:1-1000", 0, "", 0]]])
+    specs.push(["LIST", "read", "code", [["scope", "path", 0, "", 0], ["glob", "any", 0, "", 0], ["depth", "int:1-64", 0, "", 0], ["max", "int:1-1000", 0, "", 0]]])
+    specs.push(["OUTLINE", "read", "code", [["path", "path", 1, "paths", 1]]])
+    specs.push(["EDIT", "write", "code", [["span", "span", 1, "", 0], ["action", "enum:replace/insert/delete", 1, "", 0]]])
+    specs.push(["TEST", "shell", "code", [["runner", "enum:cargo/pytest/npm/go/make", 1, "", 0], ["target", "any", 0, "targets", 1]]])
+    specs.push(["WORK", "message", "code", [["ticket", "any", 1, "", 0], ["repo", "path", 0, "", 0], ["done_when", "any", 0, "", 0], ["file", "path", 0, "files", 1]]])
+    specs.push(["REPORT", "message", "code", [["ticket", "any", 0, "", 0], ["commit", "any", 0, "", 0], ["branch", "any", 0, "", 0], ["tests", "any", 0, "", 0], ["gate", "enum:green/red/skipped", 0, "", 0], ["file", "path", 0, "files", 1]]])
+    return specs
+}
+
+fn find_spec(specs, name) {
+    let i = 0
+    while i < len(specs) {
+        if specs[i][0] == name { return specs[i] }
+        i = i + 1
+    }
+    return []
+}
+
+// [field_index, list_index] with list_index -1 for a fixed key, or [].
+fn field_for_key(spec, key) {
+    let fields = spec[3]
+    let i = 0
+    while i < len(fields) {
+        let f = fields[i]
+        if f[4] == 0 && f[0] == key {
+            return tup2(i, -1)
+        }
+        if f[4] == 1 && starts_with(key, f[0]) {
+            let digits = str.substring(key, len(f[0]), len(key))
+            if len(digits) > 0 && parse_uint(digits) >= 0 {
+                return tup2(i, parse_uint(digits))
+            }
+        }
+        i = i + 1
+    }
+    return []
+}
+
+// Grammar-level kind check for typed packs (enum / int range / bool).
+fn kind_grammar_ok(kind, v) {
+    if starts_with(kind, "enum:") {
+        let values = split_on(str.substring(kind, 5, len(kind)), "/")
+        return has_str(values, v)
+    }
+    if starts_with(kind, "int:") {
+        let bounds = split_on(str.substring(kind, 4, len(kind)), "-")
+        let n = parse_uint(v)
+        if n < 0 { return false }
+        if len(v) > 1 && starts_with(v, "0") { return false }
+        return n >= parse_uint(bounds[0]) && n <= parse_uint(bounds[1])
+    }
+    if kind == "bool" {
+        return v == "true" || v == "false"
+    }
+    return true
+}
+
+fn kind_hint(kind) {
+    if kind == "bool" { return "want true or false" }
+    if starts_with(kind, "int:") { return "want an integer in the field's range" }
+    if starts_with(kind, "enum:") { return "want one of the field's listed values" }
+    return "not a value of this field's type"
+}
+
+// Value-class check: core text vs code token. Returns "" or a reason.
+fn check_value(pack, v) {
+    if pack == "core" {
+        let i = 0
+        while true {
+            let ch = str.char_at(v, i)
+            if ch == "" { break }
+            if conv.ord(ch) < 32 || ch == ":" || ch == "[" || ch == "]" {
+                return "control byte or one of : [ ]"
+            }
+            i = i + 1
+        }
+        return ""
+    }
+    if len(v) == 0 { return "empty token" }
+    if len(v) > 96 { return "token too long" }
+    let i = 0
+    while i < len(v) {
+        let c = conv.ord(str.char_at(v, i))
+        if c < 33 || c > 126 || c == 58 || c == 61 || c == 91 || c == 93 {
+            return "tokens are printable ASCII without spaces or : = [ ] (percent-escape them)"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// Percent-decoding (code-pack token values)
+// ---------------------------------------------------------------------------
+
+fn hex_val(ch) {
+    let c = conv.ord(ch)
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+// Decode %XX escapes. Returns [true, decoded] or [false, reason].
+// The decoded byte sequence must be valid UTF-8 (upstream rule).
+fn unescape_token(tok) {
+    let bytes = []
+    let i = 0
+    while i < len(tok) {
+        let ch = str.char_at(tok, i)
+        if ch == "%" {
+            if i + 2 >= len(tok) { return tup2(false, "truncated % escape") }
+            let hi = hex_val(str.char_at(tok, i + 1))
+            let lo = hex_val(str.char_at(tok, i + 2))
+            if hi < 0 || lo < 0 { return tup2(false, "bad % escape") }
+            bytes.push(hi * 16 + lo)
+            i = i + 3
+        } else {
+            bytes.push(conv.ord(ch))
+            i = i + 1
+        }
+    }
+    let out = ""
+    let j = 0
+    while j < len(bytes) {
+        let b = bytes[j]
+        if b < 128 {
+            out = out + str.chr(b)
+            j = j + 1
+        } else if b >= 194 && b <= 223 && j + 1 < len(bytes) && bytes[j + 1] >= 128 && bytes[j + 1] <= 191 {
+            out = out + str.chr((b - 192) * 64 + (bytes[j + 1] - 128))
+            j = j + 2
+        } else if b >= 224 && b <= 239 && j + 2 < len(bytes) && bytes[j + 1] >= 128 && bytes[j + 1] <= 191 && bytes[j + 2] >= 128 && bytes[j + 2] <= 191 {
+            out = out + str.chr((b - 224) * 4096 + (bytes[j + 1] - 128) * 64 + (bytes[j + 2] - 128))
+            j = j + 3
+        } else if b >= 240 && b <= 244 && j + 3 < len(bytes) && bytes[j + 1] >= 128 && bytes[j + 1] <= 191 && bytes[j + 2] >= 128 && bytes[j + 2] <= 191 && bytes[j + 3] >= 128 && bytes[j + 3] <= 191 {
+            out = out + str.chr((b - 240) * 262144 + (bytes[j + 1] - 128) * 4096 + (bytes[j + 2] - 128) * 64 + (bytes[j + 3] - 128))
+            j = j + 4
+        } else {
+            return tup2(false, "escape decodes to invalid UTF-8")
+        }
+    }
+    return tup2(true, out)
+}
+
+fn decode_value(pack, v) {
+    if pack == "core" { return tup2(true, v) }
+    return unescape_token(v)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing (mirrors upstream parse_line / parse_stream)
+// op = [spec, params, raw_line]; params = list of [key, wire_value]
+// ---------------------------------------------------------------------------
+
+fn parse_line(specs, raw) {
+    let line = raw
+    while len(line) > 0 && (starts_with(line, " ") || starts_with(line, tab())) {
+        line = str.substring(line, 1, len(line))
+    }
+    if len(line) == 0 { return tup2(false, "empty line") }
+    if !starts_with(line, "[") || !ends_with(line, "]") {
+        return tup2(false, "not a single [INTENT:key=value] op (brackets)")
+    }
+    let inner = str.substring(line, 1, len(line) - 1)
+    if str.index_of(inner, "[") >= 0 || str.index_of(inner, "]") >= 0 {
+        return tup2(false, "not a single [INTENT:key=value] op (brackets)")
+    }
+    let segs = split_on(inner, ":")
+    let name = segs[0]
+    let spec = find_spec(specs, name)
+    if len(spec) == 0 {
+        return tup2(false, "unknown intent " + quote(name))
+    }
+    let fields = spec[3]
+    let used = []
+    let fi = 0
+    while fi < len(fields) {
+        used.push(0)
+        fi = fi + 1
+    }
+    let params = []
+    let si = 1
+    while si < len(segs) {
+        let seg = segs[si]
+        let eq = str.index_of(seg, "=")
+        if eq < 0 {
+            return tup2(false, "malformed param " + quote(seg) + " (want key=value)")
+        }
+        let key = str.substring(seg, 0, eq)
+        let val = str.substring(seg, eq + 1, len(seg))
+        let found = field_for_key(spec, key)
+        if len(found) == 0 {
+            return tup2(false, name + " has no key " + quote(key))
+        }
+        let fidx = found[0]
+        if found[1] < 0 && used[fidx] > 0 {
+            return tup2(false, name + " repeats key " + quote(key) + "; each key appears once")
+        }
+        if found[1] >= 0 {
+            let expected = fields[fidx][0] + used[fidx]
+            if key != expected {
+                return tup2(false, "list key " + quote(key) + " out of sequence; want " + quote(expected))
+            }
+        }
+        used[fidx] = used[fidx] + 1
+        let vreason = check_value(spec[2], val)
+        if vreason != "" {
+            return tup2(false, "value of " + key + ": " + vreason)
+        }
+        if spec[2] == "code" && !kind_grammar_ok(fields[fidx][1], val) {
+            return tup2(false, "value of " + key + ": " + kind_hint(fields[fidx][1]))
+        }
+        params.push([key, val])
+        if len(params) > 12 {
+            return tup2(false, len(params) + " params; at most 12 allowed")
+        }
+        si = si + 1
+    }
+    return tup2(true, [spec, params, raw])
+}
+
+// Non-blank lines with 1-based numbers: list of [lineno, trimmed, result].
+fn parse_stream(specs, stream) {
+    let out = []
+    let lines = lines_of(stream)
+    let i = 0
+    while i < len(lines) {
+        let raw = trim_end_ws(lines[i])
+        if trim_start_ws(raw) != "" {
+            out.push([i + 1, raw, parse_line(specs, raw)])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn op_compact(op) {
+    let out = "[" + op[0][0]
+    let i = 0
+    while i < len(op[1]) {
+        out = out + ":" + op[1][i][0] + "=" + op[1][i][1]
+        i = i + 1
+    }
+    return out + "]"
+}
+
+// Decoded value of a fixed key, or "" when absent / undecodable
+// (code-pack tokens are never empty, so "" is a safe sentinel).
+fn op_get(op, key) {
+    let i = 0
+    while i < len(op[1]) {
+        if op[1][i][0] == key {
+            let d = decode_value(op[0][2], op[1][i][1])
+            if d[0] { return d[1] }
+            return ""
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn op_list(op, stem) {
+    let out = []
+    let i = 0
+    while i < len(op[1]) {
+        let key = op[1][i][0]
+        if starts_with(key, stem) && parse_uint(str.substring(key, len(stem), len(key))) >= 0 {
+            let d = decode_value(op[0][2], op[1][i][1])
+            if d[0] { out.push(d[1]) }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn op_num(op, key, fallback) {
+    let v = op_get(op, key)
+    if v == "" { return fallback }
+    let n = parse_uint(v)
+    if n < 0 { return fallback }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Lint (canonical form; mirrors upstream lint)
+// ---------------------------------------------------------------------------
+
+fn check_path(p) {
+    if len(p) == 0 { return "empty path" }
+    if starts_with(p, "/") || starts_with(p, str.chr(92)) || str.index_of(p, str.chr(92)) >= 0 {
+        return "path must be relative to the working root, with / separators"
+    }
+    let parts = split_on(p, "/")
+    let i = 0
+    while i < len(parts) {
+        if parts[i] == ".." { return "path must not contain .." }
+        i = i + 1
+    }
+    return ""
+}
+
+fn check_kind_lint(kind, v) {
+    if kind == "any" { return "" }
+    if kind == "path" { return check_path(v) }
+    if kind == "span" {
+        let hash = str.index_of(v, "#")
+        if hash < 0 { return check_path(v) }
+        let path = str.substring(v, 0, hash)
+        let range = str.substring(v, hash + 1, len(v))
+        let perr = check_path(path)
+        if perr != "" { return perr }
+        let dash = str.index_of(range, "-")
+        let a_s = range
+        let b_s = range
+        if dash >= 0 {
+            a_s = str.substring(range, 0, dash)
+            b_s = str.substring(range, dash + 1, len(range))
+        }
+        let a = parse_uint(a_s)
+        if a < 0 { return "span start is not a number" }
+        let b = parse_uint(b_s)
+        if b < 0 { return "span end is not a number" }
+        if a == 0 || b < a { return "span must be #START-END with 1 <= START <= END" }
+        return ""
+    }
+    if kind_grammar_ok(kind, v) { return "" }
+    if kind == "bool" { return "want true or false" }
+    if starts_with(kind, "int:") {
+        let bounds = split_on(str.substring(kind, 4, len(kind)), "-")
+        return "want an integer in " + bounds[0] + "..=" + bounds[1]
+    }
+    if starts_with(kind, "enum:") {
+        let values = split_on(str.substring(kind, 5, len(kind)), "/")
+        return "want one of " + join_with(values, "|")
+    }
+    return "not a value of this field's type"
+}
+
+// List of [key, message].
+fn lint_op(op) {
+    let spec = op[0]
+    let fields = spec[3]
+    let out = []
+    let last_field = 0
+    let next_index = []
+    let seen_one = []
+    let fi = 0
+    while fi < len(fields) {
+        next_index.push(0)
+        seen_one.push(0)
+        fi = fi + 1
+    }
+    let canonical = ""
+    fi = 0
+    while fi < len(fields) {
+        if fi > 0 { canonical = canonical + ", " }
+        canonical = canonical + fields[fi][0]
+        fi = fi + 1
+    }
+    let pi = 0
+    while pi < len(op[1]) {
+        let key = op[1][pi][0]
+        let val = op[1][pi][1]
+        let found = field_for_key(spec, key)
+        if len(found) == 0 {
+            out.push([key, "unknown key"])
+        } else {
+            let fidx = found[0]
+            if fidx < last_field {
+                out.push([key, "out of canonical order (want " + canonical + ")"])
+            }
+            if fidx > last_field { last_field = fidx }
+            if found[1] < 0 {
+                if seen_one[fidx] > 0 { out.push([key, "duplicate key"]) }
+                seen_one[fidx] = 1
+            } else {
+                if found[1] != next_index[fidx] {
+                    out.push([key, "list index " + found[1] + ", expected " + next_index[fidx]])
+                }
+                if found[1] + 1 > next_index[fidx] { next_index[fidx] = found[1] + 1 }
+            }
+            let d = decode_value(spec[2], val)
+            if !d[0] {
+                out.push([key, d[1]])
+            } else {
+                let kerr = check_kind_lint(fields[fidx][1], d[1])
+                if kerr != "" { out.push([key, kerr]) }
+            }
+        }
+        pi = pi + 1
+    }
+    fi = 0
+    while fi < len(fields) {
+        let f = fields[fi]
+        if f[4] == 0 && f[2] == 1 && seen_one[fi] == 0 {
+            out.push([f[0], "required field missing"])
+        }
+        if f[4] == 1 && next_index[fi] < f[2] {
+            out.push([f[3], "needs at least " + f[2] + " item(s)"])
+        }
+        fi = fi + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Public API: parse + check
+// ---------------------------------------------------------------------------
+
+// Parse a rune stream into op maps:
+//   {intent, fields: {key: decoded}, lists: {stem: [decoded...]}, line}
+// Grammar-level only (upstream parse_line): canonical-order and
+// required-field problems are runes_check's job, not this one's.
+// On a grammar error returns {error: "N: <reason>"} for the first bad
+// line, mirroring upstream `check` wording.
+pub fn runes_parse(stream) {
+    let specs = grammar()
+    let parsed = parse_stream(specs, stream)
+    let ops = []
+    let i = 0
+    while i < len(parsed) {
+        let res = parsed[i][2]
+        if !res[0] {
+            return any_val({"error": parsed[i][0] + ": " + res[1]})
+        }
+        let op = res[1]
+        let fields = {}
+        let lists = {}
+        let pi = 0
+        while pi < len(op[1]) {
+            let key = op[1][pi][0]
+            let found = field_for_key(op[0], key)
+            let d = decode_value(op[0][2], op[1][pi][1])
+            let value = op[1][pi][1]
+            if d[0] { value = d[1] }
+            if found[1] < 0 {
+                fields[key] = value
+            } else {
+                let stem = op[0][3][found[0]][0]
+                let existing = []
+                let ks = collections.keys(lists)
+                if has_str(ks, stem) { existing = lists[stem] }
+                existing.push(value)
+                lists[stem] = existing
+            }
+            pi = pi + 1
+        }
+        ops.push({"intent": op[0][0], "fields": fields, "lists": lists, "line": parsed[i][1]})
+        i = i + 1
+    }
+    return any_val(ops)
+}
+
+// Validate a rune stream. Returns a list of error strings in upstream
+// `check` format ("N: error: ..." / "N: lint [LINE] -- key: ..."),
+// empty when every line is a canonical rune. Economy notes are not
+// included.
+pub fn runes_check(stream) {
+    let specs = grammar()
+    let parsed = parse_stream(specs, stream)
+    let errors = []
+    let i = 0
+    while i < len(parsed) {
+        let res = parsed[i][2]
+        if !res[0] {
+            errors.push(parsed[i][0] + ": error: " + res[1])
+        } else {
+            let lints = lint_op(res[1])
+            let li = 0
+            while li < len(lints) {
+                errors.push(parsed[i][0] + ": lint " + op_compact(res[1]) + " -- " + lints[li][0] + ": " + lints[li][1])
+                li = li + 1
+            }
+        }
+        i = i + 1
+    }
+    return errors
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem access (guarded: cap failures are fatal in Crush 0.13.0)
+// ---------------------------------------------------------------------------
+
+fn fs_join(root, rel) {
+    if root == "." || root == "" { return rel }
+    if rel == "." || rel == "" { return root }
+    return root + "/" + rel
+}
+
+fn rel_join(prefix, name) {
+    if prefix == "" { return name }
+    return prefix + "/" + name
+}
+
+// Strip leading ./ segments (upstream displays canonical relative paths
+// for walked files).
+fn normalize_rel(p) {
+    let out = p
+    while starts_with(out, "./") {
+        out = str.substring(out, 2, len(out))
+    }
+    if out == "." { return "" }
+    return out
+}
+
+fn path_exists(root, rel) {
+    return fs.exists(fs_join(root, rel)) == 1
+}
+
+fn path_is_file(root, rel) {
+    if !path_exists(root, rel) { return false }
+    return fs.is_file(fs_join(root, rel)) == 1
+}
+
+// Extensions refused without reading: fs.read of non-UTF-8 content is
+// fatal in Crush 0.13.0, so binary files cannot be probed by reading.
+// Upstream detects binary content directly; a text file carrying one
+// of these extensions is a known divergence (see README).
+fn binary_ext(path) {
+    let exts = [".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".class", ".jar", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".xz", ".7z", ".mp3", ".mp4", ".mov", ".wav", ".wasm", ".pyc", ".db", ".sqlite"]
+    let i = 0
+    while i < len(exts) {
+        if ends_with(path, exts[i]) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// [true, text] or [false, upstream-style error].
+fn read_file(root, rel) {
+    if !path_exists(root, rel) {
+        return tup2(false, rel + ": not found")
+    }
+    if !path_is_file(root, rel) {
+        return tup2(false, "Is a directory (os error 21)")
+    }
+    if binary_ext(rel) {
+        return tup2(false, "binary (not UTF-8)")
+    }
+    let text = fs.read(fs_join(root, rel))
+    if len(text) > 2097152 {
+        return tup2(false, len(text) + " bytes, over the 2097152 byte limit")
+    }
+    return tup2(true, text)
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching (upstream glob_regex: ** crosses dirs, * and ? do not,
+// {a,b} alternation; a glob without / matches the file name)
+// ---------------------------------------------------------------------------
+
+fn glob_escape_ch(ch) {
+    let specials = ".+()|^$[]"
+    if str.index_of(specials, ch) >= 0 { return str.chr(92) + ch }
+    if ch == str.chr(92) { return str.chr(92) + str.chr(92) }
+    return ch
+}
+
+// [true, compiled, with_dirs] or [false, error].
+fn glob_compile(glob) {
+    let re = "^"
+    let depth = 0
+    let i = 0
+    while i < len(glob) {
+        let ch = str.char_at(glob, i)
+        if ch == "*" && str.char_at(glob, i + 1) == "*" {
+            if str.char_at(glob, i + 2) == "/" {
+                re = re + "(.*/)?"
+                i = i + 3
+            } else {
+                re = re + ".*"
+                i = i + 2
+            }
+        } else if ch == "*" {
+            re = re + "[^/]*"
+            i = i + 1
+        } else if ch == "?" {
+            re = re + "[^/]"
+            i = i + 1
+        } else if ch == "{" {
+            depth = depth + 1
+            re = re + "("
+            i = i + 1
+        } else if ch == "}" && depth > 0 {
+            depth = depth - 1
+            re = re + ")"
+            i = i + 1
+        } else if ch == "," && depth > 0 {
+            re = re + "|"
+            i = i + 1
+        } else {
+            re = re + glob_escape_ch(ch)
+            i = i + 1
+        }
+    }
+    if depth > 0 {
+        return tup2(false, "bad glob: unclosed { in glob")
+    }
+    re = re + "$"
+    let compiled = regex_compile(re)
+    if compiled[0] == false {
+        return tup2(false, "bad glob: " + compiled[3])
+    }
+    return tup3(true, compiled, str.index_of(glob, "/") >= 0)
+}
+
+// Walk files under scope ("" = root), skipping hidden entries and
+// build/dependency dirs, DFS in sorted-name order like upstream.
+// Returns [true, [rel paths]] or [false, error].
+fn walk_files(root, scope, glob, depth) {
+    let base = ""
+    if scope != "" {
+        if !path_exists(root, scope) {
+            return tup2(false, scope + ": not found")
+        }
+        if path_is_file(root, scope) {
+            return tup2(true, [normalize_rel(scope)])
+        }
+        base = normalize_rel(scope)
+    }
+    let matcher = []
+    if glob != "" {
+        let g = glob_compile(glob)
+        if !g[0] { return tup2(false, g[1]) }
+        matcher = g
+    }
+    let files = []
+    collect_files(root, base, 0, depth, matcher, files)
+    return tup2(true, files)
+}
+
+fn collect_files(root, dir_rel, level, depth, matcher, files) {
+    let skip_dirs = ["target", "node_modules", "dist", "build", "__pycache__"]
+    let dir_fs = fs_join(root, dir_rel)
+    if dir_rel == "" && (root == "." || root == "") { dir_fs = "." }
+    let entries = fs.list(dir_fs)
+    let i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if !starts_with(name, ".") {
+            let rel = rel_join(dir_rel, name)
+            if path_is_file(root, rel) {
+                if depth < 0 || level + 1 <= depth {
+                    if len(matcher) == 0 || glob_matches(matcher, rel, name) {
+                        files.push(rel)
+                    }
+                }
+            } else if path_exists(root, rel) {
+                if !has_str(skip_dirs, name) && (depth < 0 || level + 1 < depth) {
+                    collect_files(root, rel, level + 1, depth, matcher, files)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return
+}
+
+// regex_search returns null on no match; comparing that against null
+// directly is a type error on 0.13.0, so go through conv.type_of.
+fn regex_hit(compiled, line) {
+    return conv.type_of(regex_search(compiled, line)) != "null"
+}
+
+fn glob_matches(matcher, rel, name) {
+    let subject = name
+    if matcher[2] { subject = rel }
+    return regex_hit(matcher[1], subject)
+}
+
+// ---------------------------------------------------------------------------
+// Line matching: GREP regex, REFS whole word, DEF / OUTLINE definitions
+// ---------------------------------------------------------------------------
+
+// text-crush regex lacks (?:...) and lazy quantifiers; both are
+// match-neutral for a boolean search, so translate them away. \b,
+// {m,n} and (?i) stay unsupported (documented divergence).
+fn translate_pattern(pattern) {
+    let out = ""
+    let i = 0
+    while i < len(pattern) {
+        if starts_with(str.substring(pattern, i, len(pattern)), "(?:") {
+            out = out + "("
+            i = i + 3
+        } else {
+            let ch = str.char_at(pattern, i)
+            let prev = ""
+            if len(out) > 0 { prev = str.char_at(out, len(out) - 1) }
+            if ch == "?" && (prev == "*" || prev == "+" || prev == "?") {
+                i = i + 1
+            } else {
+                out = out + ch
+                i = i + 1
+            }
+        }
+    }
+    return out
+}
+
+fn whole_word_in(line, symbol) {
+    let from = 0
+    while true {
+        let rest = str.substring(line, from, len(line))
+        let i = str.index_of(rest, symbol)
+        if i < 0 { return false }
+        let at = from + i
+        let before_ok = true
+        if at > 0 && is_word_ch(str.char_at(line, at - 1)) { before_ok = false }
+        let after = at + len(symbol)
+        let after_ok = true
+        if after < len(line) && is_word_ch(str.char_at(line, after)) { after_ok = false }
+        if before_ok && after_ok { return true }
+        from = at + 1
+    }
+    return false
+}
+
+fn is_modifier(tok) {
+    let mods = ["pub", "export", "default", "async", "unsafe", "extern", "static", "abstract", "public", "private", "protected", "const"]
+    if has_str(mods, tok) { return true }
+    if starts_with(tok, "pub(") && ends_with(tok, ")") { return true }
+    return false
+}
+
+// Definition kind named by a token, or "".
+fn token_kind(tok) {
+    let kinds = ["fn", "struct", "enum", "trait", "type", "const", "static", "mod", "class", "def", "interface"]
+    if has_str(kinds, tok) { return tok }
+    if tok == "macro_rules!" { return "macro" }
+    if tok == "function" || tok == "function*" { return "function" }
+    return ""
+}
+
+fn line_tokens(line) {
+    let toks = []
+    let cur = ""
+    let i = 0
+    while true {
+        let ch = str.char_at(line, i)
+        if ch == "" || is_space_ch(ch) {
+            if cur != "" {
+                toks.push(cur)
+                cur = ""
+            }
+            if ch == "" { break }
+        } else {
+            cur = cur + ch
+        }
+        i = i + 1
+    }
+    return toks
+}
+
+// True when the line defines symbol (optionally of one kind), mirroring
+// upstream: optional modifiers, a kind keyword, then the symbol at a
+// word boundary.
+fn def_matches(line, symbol, kind) {
+    let toks = line_tokens(line)
+    let i = 0
+    while i + 1 < len(toks) {
+        let k = token_kind(toks[i])
+        if k != "" && (kind == "" || kind == k) {
+            let mods_ok = true
+            let j = 0
+            while j < i {
+                if !is_modifier(toks[j]) { mods_ok = false }
+                j = j + 1
+            }
+            if mods_ok {
+                let next = toks[i + 1]
+                if starts_with(next, symbol) {
+                    let after = len(symbol)
+                    if after >= len(next) || !is_word_ch(str.char_at(next, after)) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn outline_matches(line) {
+    let toks = line_tokens(line)
+    let i = 0
+    while i < len(toks) {
+        let mods_ok = true
+        let j = 0
+        while j < i {
+            if !is_modifier(toks[j]) { mods_ok = false }
+            j = j + 1
+        }
+        if mods_ok && toks[i] == "impl" { return true }
+        if mods_ok && token_kind(toks[i]) != "" && i + 1 < len(toks) {
+            let first = str.char_at(toks[i + 1], 0)
+            if is_alpha_ch(first) || first == "_" { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Executors (read role) and the run loop
+// ---------------------------------------------------------------------------
+
+// mode: "grep" (compiled regex), "refs" / "def" (symbol, kind).
+// Returns [true, body] or [false, error].
+fn search_files(root, mode, compiled, symbol, kind, glob, scope, max_hits) {
+    let walked = walk_files(root, scope, glob, -1)
+    if !walked[0] { return tup2(false, walked[1]) }
+    let out = ""
+    let shown = 0
+    let total = 0
+    let files_hit = 0
+    let fi = 0
+    while fi < len(walked[1]) {
+        let rel = walked[1][fi]
+        let read = read_file(root, rel)
+        if read[0] {
+            let lines = lines_of(read[1])
+            let hit_here = false
+            let li = 0
+            while li < len(lines) {
+                let line = lines[li]
+                let matched = false
+                if mode == "grep" {
+                    matched = regex_hit(compiled, line)
+                } else if mode == "refs" {
+                    matched = whole_word_in(line, symbol)
+                } else {
+                    matched = def_matches(line, symbol, kind)
+                }
+                if matched {
+                    total = total + 1
+                    hit_here = true
+                    if shown < max_hits {
+                        shown = shown + 1
+                        out = out + rel + ":" + (li + 1) + ": " + trim_start_ws(clip_line(line)) + nl()
+                    }
+                }
+                li = li + 1
+            }
+            if hit_here { files_hit = files_hit + 1 }
+        }
+        fi = fi + 1
+    }
+    if total == 0 {
+        out = out + "no matches" + nl()
+    } else if total > shown {
+        out = out + "... " + (total - shown) + " more matches (" + total + " in " + files_hit + " files); narrow with glob/scope or raise max" + nl()
+    }
+    return tup2(true, out)
+}
+
+fn exec_read(root, spans) {
+    let out = ""
+    let si = 0
+    while si < len(spans) {
+        let span = spans[si]
+        let hash = str.index_of(span, "#")
+        let path = span
+        let range_a = -1
+        let range_b = -1
+        if hash >= 0 {
+            path = str.substring(span, 0, hash)
+            let range = str.substring(span, hash + 1, len(span))
+            let dash = str.index_of(range, "-")
+            if dash >= 0 {
+                range_a = parse_uint(str.substring(range, 0, dash))
+                range_b = parse_uint(str.substring(range, dash + 1, len(range)))
+            } else {
+                range_a = parse_uint(range)
+                range_b = range_a
+            }
+            if range_a < 1 { range_a = 1 }
+            if range_b < 1 { range_b = 1 }
+        }
+        let read = read_file(root, path)
+        if !read[0] {
+            out = out + "== " + span + nl() + "error: " + read[1] + nl()
+        } else {
+            let lines = lines_of(read[1])
+            let total = len(lines)
+            let a = 1
+            let b = total
+            if range_a >= 0 {
+                a = range_a
+                b = range_b
+                if b > total { b = total }
+            } else if b > 400 {
+                b = 400
+            }
+            out = out + "== " + path + "#" + a + "-" + b + " (" + total + " lines)" + nl()
+            let i = a
+            while i <= b {
+                out = out + i + tab() + lines[i - 1] + nl()
+                i = i + 1
+            }
+            if range_a < 0 && total > b {
+                out = out + "... " + (total - b) + " more lines; ask for " + path + "#" + (b + 1) + "-" + total + nl()
+            }
+        }
+        si = si + 1
+    }
+    return out
+}
+
+fn exec_list(root, scope, glob, depth, max_entries) {
+    let walked = walk_files(root, scope, glob, depth)
+    if !walked[0] { return tup2(false, walked[1]) }
+    let files = walked[1]
+    let out = ""
+    let i = 0
+    while i < len(files) && i < max_entries {
+        out = out + files[i] + nl()
+        i = i + 1
+    }
+    if len(files) == 0 {
+        out = out + "no files" + nl()
+    } else if len(files) > max_entries {
+        out = out + "... " + (len(files) - max_entries) + " more files" + nl()
+    }
+    return tup2(true, out)
+}
+
+fn exec_outline(root, paths) {
+    let out = ""
+    let pi = 0
+    while pi < len(paths) {
+        let p = paths[pi]
+        let read = read_file(root, p)
+        if !read[0] {
+            out = out + "== " + p + nl() + "error: " + read[1] + nl()
+        } else {
+            out = out + "== " + p + nl()
+            let lines = lines_of(read[1])
+            let li = 0
+            while li < len(lines) {
+                if outline_matches(lines[li]) {
+                    out = out + (li + 1) + tab() + trim_ws(clip_line(lines[li])) + nl()
+                }
+                li = li + 1
+            }
+        }
+        pi = pi + 1
+    }
+    return out
+}
+
+// [status, body] for one parsed op.
+fn run_op(root, op) {
+    let spec = op[0]
+    let role = spec[1]
+    let intent = spec[0]
+    if role == "read" {
+        let lints = lint_op(op)
+        if len(lints) > 0 {
+            let msgs = []
+            let i = 0
+            while i < len(lints) {
+                msgs.push(lints[i][0] + ": " + lints[i][1])
+                i = i + 1
+            }
+            return tup2("error", "invalid: " + join_with(msgs, "; ") + nl())
+        }
+        if intent == "READ" {
+            return tup2("ok", exec_read(root, op_list(op, "span")))
+        }
+        if intent == "GREP" {
+            let pattern = op_get(op, "pattern")
+            let compiled = regex_compile(translate_pattern(pattern))
+            if compiled[0] == false {
+                return tup2("error", "bad pattern: " + compiled[3] + nl())
+            }
+            let res = search_files(root, "grep", compiled, "", "", op_get(op, "glob"), op_get(op, "scope"), op_num(op, "max", 50))
+            if res[0] { return tup2("ok", res[1]) }
+            return tup2("error", res[1] + nl())
+        }
+        if intent == "DEF" {
+            let symbol = op_get(op, "symbol")
+            let res = search_files(root, "def", [], symbol, op_get(op, "kind"), "", op_get(op, "scope"), 50)
+            if res[0] { return tup2("ok", res[1]) }
+            return tup2("error", res[1] + nl())
+        }
+        if intent == "REFS" {
+            let symbol = op_get(op, "symbol")
+            let res = search_files(root, "refs", [], symbol, "", "", op_get(op, "scope"), op_num(op, "max", 50))
+            if res[0] { return tup2("ok", res[1]) }
+            return tup2("error", res[1] + nl())
+        }
+        if intent == "LIST" {
+            let depth = -1
+            let depth_v = op_get(op, "depth")
+            if depth_v != "" { depth = parse_uint(depth_v) }
+            let res = exec_list(root, op_get(op, "scope"), op_get(op, "glob"), depth, op_num(op, "max", 200))
+            if res[0] { return tup2("ok", res[1]) }
+            return tup2("error", res[1] + nl())
+        }
+        if intent == "OUTLINE" {
+            return tup2("ok", exec_outline(root, op_list(op, "path")))
+        }
+        return tup2("error", "no executor for " + intent + nl())
+    }
+    if role == "write" {
+        let span = op_get(op, "span")
+        let action = op_get(op, "action")
+        return tup2("not-run", "write: not executed. Use your own edit tool at " + span + " (" + action + ")." + nl())
+    }
+    if role == "shell" {
+        let runner = op_get(op, "runner")
+        return tup2("not-run", "shell: not executed. Run with your own shell tool: runner=" + runner + " targets=" + join_with(op_list(op, "target"), ",") + nl())
+    }
+    if role == "message" {
+        return tup2("not-run", "message: nothing to execute" + nl())
+    }
+    return tup2("not-run", "core intent: a reasoning step, nothing to execute" + nl())
+}
+
+// Run a rune stream against root (relative to the --fs-root sandbox).
+// Returns {output: upstream `code-runes run` text, errors: count of
+// error-status runes}. EDIT/TEST/WORK/REPORT and core intents are
+// not-run, exactly as upstream.
+pub fn runes_run_report(stream, root) {
+    let specs = grammar()
+    let parsed = parse_stream(specs, stream)
+    let out = ""
+    let errors = 0
+    let i = 0
+    while i < len(parsed) {
+        let res = parsed[i][2]
+        let status = "error"
+        let body = ""
+        let header = parsed[i][1]
+        if !res[0] {
+            body = "not a rune: " + res[1] + nl()
+        } else {
+            header = op_compact(res[1])
+            let ran = run_op(root, res[1])
+            status = ran[0]
+            body = ran[1]
+        }
+        if status == "error" { errors = errors + 1 }
+        out = out + ">> " + header + " (" + status + ")" + nl() + body
+        i = i + 1
+    }
+    return {"output": out, "errors": errors}
+}
+
+// Run a rune stream and return only the output text.
+pub fn runes_run(stream, root) {
+    let report = runes_run_report(stream, root)
+    return report["output"]
+}

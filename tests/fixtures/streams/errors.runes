@@ -1,0 +1,13 @@
+[READ:span0=nope.txt]
+[READ:span0=sub]
+[READ:span0=bin.bin]
+[READ:span0=.hidden/secret.txt]
+[GREP:pattern=zzz_no_match]
+[DEF:symbol=nope_sym]
+[LIST:scope=nope]
+[FOO:x=1]
+not a rune
+[READ:span0=../secret]
+[GREP:max=5:pattern=parse]
+[LIST:scope=.hidden]
+[GREP:pattern=secret:scope=.hidden]

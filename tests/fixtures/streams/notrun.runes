@@ -1,0 +1,7 @@
+[EDIT:span=main.rs#1-2:action=replace]
+[TEST:runner=cargo:target0=gate:target1=fmt]
+[WORK:ticket=CR-1:done_when=green:file0=src/runes.crush]
+[REPORT:gate=green:commit=3f2a9c1]
+[SEARCH:target=coffee_shop]
+[PLAN:goal=ship:step0=grammar:step1=pack]
+[VERIFY:claim=gate_green:evidence0=tests]
