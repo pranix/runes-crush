@@ -37,10 +37,12 @@ echo "=== 2. crush-test suite ==="
 echo ""
 echo "=== 3. Fixture diffs vs reference code-runes ==="
 # Every stream in tests/fixtures/streams must produce byte-identical
-# output and the same exit code as upstream `code-runes run`.
-# Allowlisted divergences: none in these streams. Known divergences
-# (bad-pattern wording, binary-extension refusal, regex subset) are
-# documented in README.md and deliberately kept out of the fixtures.
+# output and the same exit code as upstream `code-runes run`
+# (unicode.runes covers non-ASCII content, names, values and the
+# 200-byte clip boundary; no allowlisted divergences in these
+# streams). Known divergences (bad-pattern wording,
+# binary-extension refusal, regex subset) are documented in
+# README.md and deliberately kept out of the fixtures.
 for stream in "$STREAMS"/*.runes; do
     name="$(basename "$stream")"
     set +e

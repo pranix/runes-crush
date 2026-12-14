@@ -103,8 +103,14 @@ streams in `tests/fixtures/streams/`; these are the deliberate gaps:
 - **Oversized files are read before refusal.** No byte-size cap is
   declared, so the 2 MiB check happens after `fs.read`; the error
   message and byte count match upstream for UTF-8 files.
-- **Line clipping counts chars, upstream bytes** (200 either way;
-  identical for ASCII).
+- **REFS/DEF word boundaries approximate Unicode `\w`.** Upstream uses
+  the regex crate's Unicode `\b`; the Crush side treats ASCII word
+  chars plus the common letter blocks (Latin, Greek, Cyrillic,
+  Hebrew, Arabic, kana, CJK, Hangul) as word chars and everything
+  else (emoji, em-dash, punctuation) as non-word. Combining marks and
+  exotic scripts may differ. Non-ASCII content otherwise matches
+  upstream byte for byte, including the 200-byte line clip backing
+  off to a char boundary (see `tests/fixtures/streams/unicode.runes`).
 - **`runes_check` omits economy notes** (`note:` lines); errors only.
 - **DEF/OUTLINE are token-based**, mirroring upstream's modifier +
   kind-keyword + symbol-boundary heuristic without a regex. Exotic

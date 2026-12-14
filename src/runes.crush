@@ -24,7 +24,15 @@
 import text { regex_compile, regex_search }
 
 // ---------------------------------------------------------------------------
-// Small string helpers (byte-indexed where ASCII, char-aware where needed)
+// Small string helpers
+//
+// Crush 0.13.0 string indexing is mixed: len / str.index_of /
+// str.substring are BYTE-indexed (substring panics when an index lands
+// inside a multi-byte char), while str.char_at is CHAR-indexed and
+// returns "" out of range. Every helper below is therefore char-wise
+// via char_at, converting to a byte offset only at ASCII boundaries or
+// through byte_off. Never slice file content or rune values by a
+// computed byte index without proving it is a char boundary.
 // ---------------------------------------------------------------------------
 
 fn nl() {
@@ -57,49 +65,115 @@ fn tup3(a, b, c) {
 }
 
 fn is_digit_ch(ch) {
+    if ch == "" { return false }
     let c = conv.ord(ch)
     return c >= 48 && c <= 57
 }
 
 fn is_alpha_ch(ch) {
+    if ch == "" { return false }
     let c = conv.ord(ch)
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 }
 
+// Word char for REFS/DEF boundaries. Upstream uses the regex crate's
+// Unicode \b (\w = Alphabetic + marks + decimal digits + connector
+// punctuation + join controls). This approximates the alphabetic part
+// with the common letter blocks; symbols, emoji and punctuation such
+// as — are non-word, matching upstream. Exotic scripts and combining
+// marks may differ (see README).
 fn is_word_ch(ch) {
-    return is_alpha_ch(ch) || is_digit_ch(ch) || ch == "_"
+    if ch == "" { return false }
+    if is_alpha_ch(ch) || is_digit_ch(ch) || ch == "_" { return true }
+    let c = conv.ord(ch)
+    if c < 128 { return false }
+    if c == 215 || c == 247 { return false }
+    if c >= 192 && c <= 591 { return true }
+    if c >= 880 && c <= 8191 { return true }
+    if c >= 12352 && c <= 12543 { return true }
+    if c >= 13312 && c <= 40959 { return true }
+    if c >= 44032 && c <= 55215 { return true }
+    return false
 }
 
+// Rust char::is_whitespace (upstream trim / \s semantics).
 fn is_space_ch(ch) {
-    return ch == " " || ch == tab() || ch == str.chr(13)
+    if ch == "" { return false }
+    let c = conv.ord(ch)
+    if c >= 9 && c <= 13 { return true }
+    if c == 32 || c == 133 || c == 160 || c == 5760 { return true }
+    if c >= 8192 && c <= 8202 { return true }
+    if c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 { return true }
+    return false
+}
+
+// UTF-8 byte length of one char (as returned by str.char_at).
+fn utf8_len_ch(ch) {
+    let c = conv.ord(ch)
+    if c < 128 { return 1 }
+    if c < 2048 { return 2 }
+    if c < 65536 { return 3 }
+    return 4
+}
+
+fn char_len(s) {
+    let i = 0
+    while str.char_at(s, i) != "" {
+        i = i + 1
+    }
+    return i
+}
+
+// Byte offset of char index ci in s (ci may be char_len(s)).
+fn byte_off(s, ci) {
+    let off = 0
+    let i = 0
+    while i < ci {
+        off = off + utf8_len_ch(str.char_at(s, i))
+        i = i + 1
+    }
+    return off
 }
 
 fn starts_with(s, prefix) {
-    if len(s) < len(prefix) { return false }
-    return str.substring(s, 0, len(prefix)) == prefix
+    let i = 0
+    while true {
+        let p = str.char_at(prefix, i)
+        if p == "" { return true }
+        if str.char_at(s, i) != p { return false }
+        i = i + 1
+    }
+    return false
 }
 
 fn ends_with(s, suffix) {
-    if len(s) < len(suffix) { return false }
-    return str.substring(s, len(s) - len(suffix), len(s)) == suffix
+    let cs = char_len(s)
+    let ct = char_len(suffix)
+    if ct > cs { return false }
+    let i = 0
+    while i < ct {
+        if str.char_at(s, cs - ct + i) != str.char_at(suffix, i) { return false }
+        i = i + 1
+    }
+    return true
 }
 
 fn trim_start_ws(s) {
     let i = 0
-    while i < len(s) && is_space_ch(str.char_at(s, i)) {
+    while is_space_ch(str.char_at(s, i)) {
         i = i + 1
     }
     if i == 0 { return s }
-    return str.substring(s, i, len(s))
+    return str.substring(s, byte_off(s, i), len(s))
 }
 
 fn trim_end_ws(s) {
-    let n = len(s)
+    let n = char_len(s)
     while n > 0 && is_space_ch(str.char_at(s, n - 1)) {
         n = n - 1
     }
-    if n == len(s) { return s }
-    return str.substring(s, 0, n)
+    if byte_off(s, n) == len(s) { return s }
+    return str.substring(s, 0, byte_off(s, n))
 }
 
 fn trim_ws(s) {
@@ -151,7 +225,10 @@ fn lines_of(text) {
     let i = 0
     while i < len(parts) {
         let line = parts[i]
-        if ends_with(line, str.chr(13)) {
+        // Fast path: index_of is native; ends_with would count chars
+        // of every line in the file. \r is ASCII, so len-1 is a
+        // char boundary when the line really ends with it.
+        if str.index_of(line, str.chr(13)) >= 0 && ends_with(line, str.chr(13)) {
             line = str.substring(line, 0, len(line) - 1)
         }
         out.push(line)
@@ -173,8 +250,9 @@ fn parse_uint(s) {
     if len(s) == 0 { return -1 }
     let n = 0
     let i = 0
-    while i < len(s) {
+    while true {
         let ch = str.char_at(s, i)
+        if ch == "" { break }
         if !is_digit_ch(ch) { return -1 }
         n = n * 10 + (conv.ord(ch) - 48)
         if n > 1000000000 { return n }
@@ -187,20 +265,23 @@ fn quote(s) {
     return str.chr(34) + s + str.chr(34)
 }
 
-// Clip a result line the upstream way: trim trailing whitespace, then
-// at most 200 units. Upstream clips at 200 bytes on a char boundary;
-// this clips at 200 chars (identical for ASCII).
+// Clip a result line the upstream way (exec.rs clip): trim trailing
+// whitespace, then at most 200 BYTES, backing off to a char boundary
+// when byte 200 lands inside a multi-byte char.
 fn clip_line(line) {
     let t = trim_end_ws(line)
-    let out = ""
+    if len(t) <= 200 { return t }
+    let off = 0
     let i = 0
-    while i < 200 {
+    while true {
         let ch = str.char_at(t, i)
         if ch == "" { break }
-        out = out + ch
+        let w = utf8_len_ch(ch)
+        if off + w > 200 { break }
+        off = off + w
         i = i + 1
     }
-    return out
+    return str.substring(t, 0, off)
 }
 
 // ---------------------------------------------------------------------------
@@ -308,8 +389,10 @@ fn check_value(pack, v) {
     if len(v) == 0 { return "empty token" }
     if len(v) > 96 { return "token too long" }
     let i = 0
-    while i < len(v) {
-        let c = conv.ord(str.char_at(v, i))
+    while true {
+        let ch = str.char_at(v, i)
+        if ch == "" { break }
+        let c = conv.ord(ch)
         if c < 33 || c > 126 || c == 58 || c == 61 || c == 91 || c == 93 {
             return "tokens are printable ASCII without spaces or : = [ ] (percent-escape them)"
         }
@@ -323,6 +406,7 @@ fn check_value(pack, v) {
 // ---------------------------------------------------------------------------
 
 fn hex_val(ch) {
+    if ch == "" { return -1 }
     let c = conv.ord(ch)
     if c >= 48 && c <= 57 { return c - 48 }
     if c >= 65 && c <= 70 { return c - 55 }
@@ -334,17 +418,21 @@ fn hex_val(ch) {
 // The decoded byte sequence must be valid UTF-8 (upstream rule).
 fn unescape_token(tok) {
     let bytes = []
+    let nch = char_len(tok)
     let i = 0
-    while i < len(tok) {
+    while i < nch {
         let ch = str.char_at(tok, i)
         if ch == "%" {
-            if i + 2 >= len(tok) { return tup2(false, "truncated % escape") }
+            if i + 2 >= nch { return tup2(false, "truncated % escape") }
             let hi = hex_val(str.char_at(tok, i + 1))
             let lo = hex_val(str.char_at(tok, i + 2))
             if hi < 0 || lo < 0 { return tup2(false, "bad % escape") }
             bytes.push(hi * 16 + lo)
             i = i + 3
         } else {
+            // Wire tokens are validated printable ASCII before decode;
+            // a raw non-ASCII char here is refused, never sliced.
+            if conv.ord(ch) > 127 { return tup2(false, "escape decodes to invalid UTF-8") }
             bytes.push(conv.ord(ch))
             i = i + 1
         }
@@ -747,7 +835,7 @@ fn path_is_file(root, rel) {
 // Upstream detects binary content directly; a text file carrying one
 // of these extensions is a known divergence (see README).
 fn binary_ext(path) {
-    let exts = [".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".class", ".jar", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".xz", ".7z", ".mp3", ".mp4", ".mov", ".wav", ".wasm", ".pyc", ".db", ".sqlite"]
+    let exts = [".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".class", ".jar", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".xz", ".7z", ".mp3", ".mp4", ".mov", ".wav", ".wasm", ".pyc", ".db", ".sqlite", ".ttf", ".otf", ".woff", ".woff2"]
     let i = 0
     while i < len(exts) {
         if ends_with(path, exts[i]) { return true }
@@ -791,8 +879,9 @@ fn glob_compile(glob) {
     let re = "^"
     let depth = 0
     let i = 0
-    while i < len(glob) {
+    while true {
         let ch = str.char_at(glob, i)
+        if ch == "" { break }
         if ch == "*" && str.char_at(glob, i + 1) == "*" {
             if str.char_at(glob, i + 2) == "/" {
                 re = re + "(.*/)?"
@@ -907,40 +996,52 @@ fn glob_matches(matcher, rel, name) {
 // {m,n} and (?i) stay unsupported (documented divergence).
 fn translate_pattern(pattern) {
     let out = ""
+    let prev = ""
     let i = 0
-    while i < len(pattern) {
-        if starts_with(str.substring(pattern, i, len(pattern)), "(?:") {
+    while true {
+        let ch = str.char_at(pattern, i)
+        if ch == "" { break }
+        if ch == "(" && str.char_at(pattern, i + 1) == "?" && str.char_at(pattern, i + 2) == ":" {
             out = out + "("
+            prev = "("
             i = i + 3
+        } else if ch == "?" && (prev == "*" || prev == "+" || prev == "?") {
+            i = i + 1
         } else {
-            let ch = str.char_at(pattern, i)
-            let prev = ""
-            if len(out) > 0 { prev = str.char_at(out, len(out) - 1) }
-            if ch == "?" && (prev == "*" || prev == "+" || prev == "?") {
-                i = i + 1
-            } else {
-                out = out + ch
-                i = i + 1
-            }
+            out = out + ch
+            prev = ch
+            i = i + 1
         }
     }
     return out
 }
 
+// Upstream REFS is regex \b<symbol>\b: a word boundary on each side,
+// i.e. exactly one of (neighbour, symbol edge char) is a word char.
+// index_of gives a byte offset; convert it to a char index before
+// looking at neighbours (char_at is char-indexed, len is bytes).
 fn whole_word_in(line, symbol) {
+    if symbol == "" { return false }
+    let sym_chars = char_len(symbol)
+    let first_word = is_word_ch(str.char_at(symbol, 0))
+    let last_word = is_word_ch(str.char_at(symbol, sym_chars - 1))
     let from = 0
-    while true {
+    while from <= len(line) {
         let rest = str.substring(line, from, len(line))
         let i = str.index_of(rest, symbol)
         if i < 0 { return false }
         let at = from + i
-        let before_ok = true
-        if at > 0 && is_word_ch(str.char_at(line, at - 1)) { before_ok = false }
-        let after = at + len(symbol)
-        let after_ok = true
-        if after < len(line) && is_word_ch(str.char_at(line, after)) { after_ok = false }
-        if before_ok && after_ok { return true }
-        from = at + 1
+        let ci = 0
+        let off = 0
+        while off < at {
+            off = off + utf8_len_ch(str.char_at(line, ci))
+            ci = ci + 1
+        }
+        let before_word = false
+        if ci > 0 { before_word = is_word_ch(str.char_at(line, ci - 1)) }
+        let after_word = is_word_ch(str.char_at(line, ci + sym_chars))
+        if before_word != first_word && after_word != last_word { return true }
+        from = at + utf8_len_ch(str.char_at(line, ci))
     }
     return false
 }
@@ -999,8 +1100,10 @@ fn def_matches(line, symbol, kind) {
             if mods_ok {
                 let next = toks[i + 1]
                 if starts_with(next, symbol) {
-                    let after = len(symbol)
-                    if after >= len(next) || !is_word_ch(str.char_at(next, after)) {
+                    // Upstream ends the symbol with \b.
+                    let after_ch = str.char_at(next, char_len(symbol))
+                    let last_word = is_word_ch(str.char_at(symbol, char_len(symbol) - 1))
+                    if is_word_ch(after_ch) != last_word {
                         return true
                     }
                 }
