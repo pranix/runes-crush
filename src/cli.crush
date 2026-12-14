@@ -1,0 +1,53 @@
+// cli.crush — run a rune stream from stdin against a root directory.
+//
+// Usage:
+//   crush-run run -L src -L <text-crush/src> --fs --fs-root <sandbox> \
+//     --max-steps 50000000 src/cli.crush -- --root <dir>
+//
+// --root is relative to the --fs-root sandbox (default ".", the sandbox
+// root itself). Prints upstream `code-runes run` output. Exit 0 when
+// every rune is ok or not-run, 1 when any rune errors (upstream
+// behavior), 2 on a usage error.
+//
+// Capabilities: --fs: fs.exists, fs.is_file, fs.list, fs.read
+// (via the runes library). io.read_line is ambient.
+
+import runes { runes_run_report }
+
+fn main() {
+    let args = sys.args()
+    let root = "."
+    let i = 0
+    while i < len(args) {
+        if args[i] == "--root" && i + 1 < len(args) {
+            root = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--help" || args[i] == "-h" {
+            print("usage: cli.crush [--root DIR] < stream.runes")
+            sys.exit(0)
+            return
+        } else {
+            print("cli.crush: unknown argument " + args[i])
+            sys.exit(2)
+            return
+        }
+    }
+    let stream = ""
+    let line = io.read_line()
+    while line != null {
+        stream = stream + line + str.chr(10)
+        line = io.read_line()
+    }
+    let report = runes_run_report(stream, root)
+    let output = report["output"]
+    if len(output) > 0 {
+        // print appends its own newline; output already ends with one.
+        io.print(str.substring(output, 0, len(output) - 1))
+    }
+    if report["errors"] > 0 {
+        sys.exit(1)
+        return
+    }
+    sys.exit(0)
+    return
+}

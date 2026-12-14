@@ -1,0 +1,89 @@
+// test_runes.crush — crush-test suite for the runes library.
+// Run via run-tests.sh (needs -L src -L <text-crush/src>
+// -L <crush-test/src> and --fs --fs-root tests/fixtures/tree).
+
+import crush_test { suite_new, suite_test, suite_run, assert_eq, assert_true, assert_contains }
+import runes { runes_parse, runes_check, runes_run, runes_run_report }
+
+fn nl() {
+    return str.chr(10)
+}
+
+fn main() {
+    let s = suite_new("runes", "tests/test_runes.crush")
+
+    suite_test(s, "parse core and code ops", || {
+        let ops = runes_parse("[PLAN:goal=ship:step0=grammar:step1=pack]" + nl() + "[GREP:pattern=fn%20parse:max=5]")
+        assert_eq(len(ops), 2, "two ops")
+        assert_eq(ops[0]["intent"], "PLAN", "intent")
+        assert_eq(ops[0]["fields"]["goal"], "ship", "fixed field")
+        assert_eq(ops[0]["lists"]["step"], ["grammar", "pack"], "list field")
+        assert_eq(ops[1]["fields"]["pattern"], "fn parse", "percent-decoded")
+        assert_eq(ops[1]["line"], "[GREP:pattern=fn%20parse:max=5]", "original line")
+    })
+
+    suite_test(s, "parse error map names line and reason", || {
+        let bad = runes_parse("[SEARCH:target=a]" + nl() + nl() + "[FOO:x=1]")
+        assert_eq(bad["error"], "3: unknown intent " + str.chr(34) + "FOO" + str.chr(34), "error wording")
+    })
+
+    suite_test(s, "check accepts canonical streams", || {
+        assert_eq(runes_check("[SEARCH:target=a b]"), [], "core text value")
+        assert_eq(runes_check("[COMPARE]"), [], "empty lists ok")
+        assert_eq(runes_check("[READ:span0=a.txt#1-2]"), [], "span ok")
+        assert_eq(runes_check(""), [], "empty stream")
+    })
+
+    suite_test(s, "check parse errors mirror upstream", || {
+        assert_eq(runes_check("[SEARCH:target=a:target=b]")[0], "1: error: SEARCH repeats key " + str.chr(34) + "target" + str.chr(34) + "; each key appears once", "duplicate")
+        assert_eq(runes_check("[PLAN:goal=g:step1=a]")[0], "1: error: list key " + str.chr(34) + "step1" + str.chr(34) + " out of sequence; want " + str.chr(34) + "step0" + str.chr(34), "list sequence")
+        assert_eq(runes_check("[GREP:pattern=a:max=0]")[0], "1: error: value of max: want an integer in the field's range", "int range")
+        assert_eq(runes_check("[DEF:symbol=x:kind=bogus]")[0], "1: error: value of kind: want one of the field's listed values", "enum")
+        assert_eq(runes_check("[GREP:pattern=a b]")[0], "1: error: value of pattern: tokens are printable ASCII without spaces or : = [ ] (percent-escape them)", "token class")
+        assert_eq(runes_check("hello")[0], "1: error: not a single [INTENT:key=value] op (brackets)", "brackets")
+    })
+
+    suite_test(s, "check lint errors mirror upstream", || {
+        assert_eq(runes_check("[SEARCH]")[0], "1: lint [SEARCH] -- target: required field missing", "required")
+        assert_eq(runes_check("[READ]")[0], "1: lint [READ] -- spans: needs at least 1 item(s)", "list min")
+        assert_eq(runes_check("[GREP:max=5:pattern=a]")[0], "1: lint [GREP:max=5:pattern=a] -- pattern: out of canonical order (want pattern, glob, scope, max)", "order")
+        assert_eq(runes_check("[EXECUTE:task=t:async=yes]")[0], "1: lint [EXECUTE:task=t:async=yes] -- async: want true or false", "bool")
+        assert_eq(runes_check("[READ:span0=../x]")[0], "1: lint [READ:span0=../x] -- span0: path must not contain ..", "path jail")
+        assert_eq(runes_check("[GREP:pattern=%zz]")[0], "1: lint [GREP:pattern=%zz] -- pattern: bad % escape", "percent")
+    })
+
+    suite_test(s, "run batch against fixture tree", || {
+        let out = runes_run("[DEF:symbol=parse_line]" + nl() + "[LIST:scope=sub]", ".")
+        assert_contains(out, ">> [DEF:symbol=parse_line] (ok)", "header")
+        assert_contains(out, "app.py:1: def parse_line(s):", "py def")
+        assert_contains(out, "main.rs:1: pub fn parse_line", "rs def")
+        assert_contains(out, "sub/deep.txt", "list scope")
+    })
+
+    suite_test(s, "run not-run wording", || {
+        let out = runes_run("[EDIT:span=main.rs#1-2:action=replace]" + nl() + "[SEARCH:target=x]", ".")
+        assert_contains(out, "write: not executed. Use your own edit tool at main.rs#1-2 (replace).", "edit")
+        assert_contains(out, "core intent: a reasoning step, nothing to execute", "core")
+    })
+
+    suite_test(s, "non-ascii values and content", || {
+        assert_eq(runes_check("[VERIFY:claim=café_green:evidence0=😀]"), [], "core text non-ascii ok")
+        assert_contains(runes_check("[GREP:pattern=café]")[0], "tokens are printable ASCII", "raw non-ascii token refused, not a crash")
+        assert_eq(runes_check("[GREP:pattern=caf%C3%A9]"), [], "percent-decoded non-ascii ok")
+        let out = runes_run("[READ:span0=unicode.txt#1-2]" + nl() + "[DEF:symbol=caf%C3%A9]" + nl() + "[REFS:symbol=parse_line]", ".")
+        assert_contains(out, "café menu —", "read em-dash line")
+        assert_contains(out, "unicode.txt:3: fn café() {", "def non-ascii symbol")
+        assert_contains(out, "unicode.txt:6: —parse_line", "refs boundary after em-dash")
+        assert_contains(out, "unicode.txt:7: 😀parse_line", "refs boundary after emoji")
+    })
+
+    suite_test(s, "run report counts errors", || {
+        let report = runes_run_report("[LIST:scope=nope]" + nl() + "[LIST]", ".")
+        assert_eq(report["errors"], 1, "one error")
+        assert_contains(report["output"], "nope: not found", "scope error")
+        assert_true(len(report["output"]) > 0, "output present")
+    })
+
+    suite_run(s, "text", "")
+    return
+}
