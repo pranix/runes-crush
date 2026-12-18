@@ -80,6 +80,17 @@ Exactly `--fs: fs.exists, fs.is_file, fs.list, fs.read` (audited in
 `run-tests.sh`). Depends on the `text` capsule (regex) — zero caps.
 No writes, no network, no processes.
 
+## String units: dual compatibility
+
+Crush 0.13.0 indexes strings by bytes (`len` / `str.index_of` /
+`str.substring`) while `str.char_at` counts chars. crush-ast's
+Unreleased changelog switches those to char units. This capsule
+probes the host at runtime (`len` of a known 2-byte char) and
+routes the few unit-mixing sites through char-level helpers, so
+behavior — including the upstream 200-**byte** line clip and the
+2 MiB file limit, both kept in bytes — is identical on either.
+No version sniffing, and no `str.byte_len` (absent on 0.13.0).
+
 ## Known divergences from upstream
 
 Verified byte-identical against the reference binary on the fixture

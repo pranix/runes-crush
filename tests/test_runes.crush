@@ -4,6 +4,25 @@
 
 import crush_test { suite_new, suite_test, suite_run, assert_eq, assert_true, assert_contains }
 import runes { runes_parse, runes_check, runes_run, runes_run_report }
+// Private helpers, imported for the dual-compat unit tests below.
+// Root-package imports of non-pub names warn (W-VIS01) on 0.13.0;
+// the assertions are char-level, so they must pass unchanged on a
+// char-units host. The char branch itself cannot be forced here:
+// it calls the host substring with char indices, which only a
+// char-units host interprets that way -- simulating it on 0.13.0
+// would mean reimplementing substring. What is pinned instead is
+// every computation around the branch (counts, fit, boundaries).
+import runes { byte_units, char_len, byte_len_of, slice_chars, trim_ws, clip_line, clip_fit_chars, whole_word_in }
+
+fn repeat_ch(ch, n) {
+    let out = ""
+    let i = 0
+    while i < n {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
 
 fn nl() {
     return str.chr(10)
@@ -82,6 +101,44 @@ fn main() {
         assert_eq(report["errors"], 1, "one error")
         assert_contains(report["output"], "nope: not found", "scope error")
         assert_true(len(report["output"]) > 0, "output present")
+    })
+
+    suite_test(s, "dual-compat helpers are char-level", || {
+        // Probe agrees with the host: len counts bytes iff byte_units.
+        assert_eq(byte_units(), len(str.chr(233)) == 2, "probe matches host len")
+        assert_eq(char_len("café😀x"), 6, "char_len counts chars")
+        assert_eq(char_len(""), 0, "char_len empty")
+        assert_eq(byte_len_of("café😀x"), 10, "byte_len_of counts UTF-8 bytes")
+        assert_eq(byte_len_of("plain"), 5, "byte_len_of ascii")
+        assert_eq(slice_chars("café😀x", 2, 5), "fé😀", "slice_chars multi-byte")
+        assert_eq(slice_chars("café😀x", 0, 6), "café😀x", "slice_chars whole")
+        assert_eq(slice_chars("café😀x", 4, 4), "", "slice_chars empty range")
+        assert_eq(trim_ws(str.chr(160) + "café" + str.chr(8195)), "café", "trim unicode spaces")
+        assert_eq(trim_ws("  plain  "), "plain", "trim ascii spaces")
+    })
+
+    suite_test(s, "clip stays 200 bytes in either unit mode", || {
+        assert_eq(clip_line(repeat_ch("a", 200)), repeat_ch("a", 200), "exactly 200 bytes kept")
+        assert_eq(clip_line(repeat_ch("a", 201)), repeat_ch("a", 200), "201st byte clipped")
+        // 199 ascii + e-acute (2 bytes) = 201 bytes: the char that
+        // straddles byte 200 is dropped whole, never split.
+        assert_eq(clip_line(repeat_ch("a", 199) + "é"), repeat_ch("a", 199), "straddling char dropped")
+        assert_eq(clip_line(repeat_ch("a", 198) + "é"), repeat_ch("a", 198) + "é", "exactly 200 with multi-byte kept")
+        // 100 e-acutes = 200 bytes; one more clips to 100 chars.
+        assert_eq(clip_fit_chars(repeat_ch("é", 101)), 100, "fit count in chars")
+        assert_eq(char_len(clip_line(repeat_ch("é", 101))), 100, "clip result char count")
+        assert_eq(byte_len_of(clip_line(repeat_ch("😀", 60))), 200, "emoji clip byte count")
+        assert_eq(clip_line("short   "), "short", "trailing ws trimmed before clip")
+    })
+
+    suite_test(s, "whole word boundaries around glyphs", || {
+        assert_true(whole_word_in("—parse_line", "parse_line"), "em-dash before")
+        assert_true(whole_word_in("😀parse_line😀", "parse_line"), "emoji both sides")
+        assert_true(whole_word_in("fn café() {", "café"), "non-ascii symbol")
+        assert_eq(whole_word_in("xparse_line", "parse_line"), false, "word char before")
+        assert_eq(whole_word_in("parse_lines", "parse_line"), false, "word char after")
+        assert_eq(whole_word_in("caféx", "café"), false, "letter after non-ascii symbol")
+        assert_true(whole_word_in("é parse_line é parse_line", "parse_line"), "second occurrence after glyphs")
     })
 
     suite_run(s, "text", "")
