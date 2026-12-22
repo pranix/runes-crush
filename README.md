@@ -6,7 +6,7 @@ Crush programs. A library capsule implementing the
 (11 core intents + 10 code-pack intents) in Crush itself, so runes are
 runnable code without leaving the language.
 
-Status: **v0.1.0** — first release; capsules registry entry proposed
+Status: **v0.1.1** — dual-compatible string units (byte units on 0.13.0, char units on 0.14+), verified on both
 as `runes`.
 
 ## Examples
