@@ -33,6 +33,18 @@ import text { regex_compile, regex_search }
 // via char_at, converting to a byte offset only at ASCII boundaries or
 // through byte_off. Never slice file content or rune values by a
 // computed byte index without proving it is a char boundary.
+//
+// Dual compatibility: crush-ast Unreleased switches len / str.len /
+// str.index_of / str.substring / str.pad_* to CHAR units (with a new
+// str.byte_len this code must not call; it does not exist on 0.13.0).
+// byte_units() probes the host at runtime -- no version sniffing --
+// and the few sites that mix char indices with substring/index_of/len
+// route through slice_chars / byte_len_of / char_len, so behavior is
+// identical on both. Self-consistent sites (index_of feeding
+// substring, len as the end bound, ASCII prefix lengths) need no
+// branch: every quantity is in host units on both. Once min_crush
+// passes the char-units release, delete byte_units and the byte
+// branches and keep the char paths.
 // ---------------------------------------------------------------------------
 
 fn nl() {
@@ -116,7 +128,15 @@ fn utf8_len_ch(ch) {
     return 4
 }
 
+// True on 0.13.0 (len counts bytes), false once len counts chars.
+// str.chr(233) is e-acute: 2 bytes, 1 char. No module state exists
+// to cache this in, and the probe is one len call.
+fn byte_units() {
+    return len(str.chr(233)) == 2
+}
+
 fn char_len(s) {
+    if !byte_units() { return len(s) }
     let i = 0
     while str.char_at(s, i) != "" {
         i = i + 1
@@ -125,6 +145,7 @@ fn char_len(s) {
 }
 
 // Byte offset of char index ci in s (ci may be char_len(s)).
+// Only meaningful in byte mode; char-mode callers use ci directly.
 fn byte_off(s, ci) {
     let off = 0
     let i = 0
@@ -133,6 +154,30 @@ fn byte_off(s, ci) {
         i = i + 1
     }
     return off
+}
+
+// s[from_char..to_char] by char indices, in whichever unit the
+// host's substring uses.
+fn slice_chars(s, from_char, to_char) {
+    if byte_units() {
+        return str.substring(s, byte_off(s, from_char), byte_off(s, to_char))
+    }
+    return str.substring(s, from_char, to_char)
+}
+
+// Length of s in UTF-8 bytes on either host (len only counts bytes
+// in byte mode; do not call str.byte_len, absent on 0.13.0).
+fn byte_len_of(s) {
+    if byte_units() { return len(s) }
+    let total = 0
+    let i = 0
+    while true {
+        let ch = str.char_at(s, i)
+        if ch == "" { break }
+        total = total + utf8_len_ch(ch)
+        i = i + 1
+    }
+    return total
 }
 
 fn starts_with(s, prefix) {
@@ -164,7 +209,7 @@ fn trim_start_ws(s) {
         i = i + 1
     }
     if i == 0 { return s }
-    return str.substring(s, byte_off(s, i), len(s))
+    return slice_chars(s, i, char_len(s))
 }
 
 fn trim_end_ws(s) {
@@ -172,8 +217,8 @@ fn trim_end_ws(s) {
     while n > 0 && is_space_ch(str.char_at(s, n - 1)) {
         n = n - 1
     }
-    if byte_off(s, n) == len(s) { return s }
-    return str.substring(s, 0, byte_off(s, n))
+    if n == char_len(s) { return s }
+    return slice_chars(s, 0, n)
 }
 
 fn trim_ws(s) {
@@ -267,10 +312,10 @@ fn quote(s) {
 
 // Clip a result line the upstream way (exec.rs clip): trim trailing
 // whitespace, then at most 200 BYTES, backing off to a char boundary
-// when byte 200 lands inside a multi-byte char.
-fn clip_line(line) {
-    let t = trim_end_ws(line)
-    if len(t) <= 200 { return t }
+// when byte 200 lands inside a multi-byte char. The limit stays in
+// bytes on a char-units host too, so output is identical across
+// versions; the fit count is computed from char codes, never len.
+fn clip_fit_chars(t) {
     let off = 0
     let i = 0
     while true {
@@ -281,7 +326,13 @@ fn clip_line(line) {
         off = off + w
         i = i + 1
     }
-    return str.substring(t, 0, off)
+    return i
+}
+
+fn clip_line(line) {
+    let t = trim_end_ws(line)
+    if byte_len_of(t) <= 200 { return t }
+    return slice_chars(t, 0, clip_fit_chars(t))
 }
 
 // ---------------------------------------------------------------------------
@@ -856,8 +907,10 @@ fn read_file(root, rel) {
         return tup2(false, "binary (not UTF-8)")
     }
     let text = fs.read(fs_join(root, rel))
-    if len(text) > 2097152 {
-        return tup2(false, len(text) + " bytes, over the 2097152 byte limit")
+    // The upstream limit is in bytes; len only counts bytes in
+    // byte mode, hence byte_len_of.
+    if byte_len_of(text) > 2097152 {
+        return tup2(false, byte_len_of(text) + " bytes, over the 2097152 byte limit")
     }
     return tup2(true, text)
 }
@@ -1018,30 +1071,35 @@ fn translate_pattern(pattern) {
 
 // Upstream REFS is regex \b<symbol>\b: a word boundary on each side,
 // i.e. exactly one of (neighbour, symbol edge char) is a word char.
-// index_of gives a byte offset; convert it to a char index before
-// looking at neighbours (char_at is char-indexed, len is bytes).
+// index_of returns host units: a byte offset in byte mode, a char
+// index in char mode. Convert to a char index before looking at
+// neighbours (char_at is char-indexed on both).
 fn whole_word_in(line, symbol) {
     if symbol == "" { return false }
     let sym_chars = char_len(symbol)
     let first_word = is_word_ch(str.char_at(symbol, 0))
     let last_word = is_word_ch(str.char_at(symbol, sym_chars - 1))
+    let total = char_len(line)
     let from = 0
-    while from <= len(line) {
-        let rest = str.substring(line, from, len(line))
+    while from <= total {
+        let rest = slice_chars(line, from, total)
         let i = str.index_of(rest, symbol)
         if i < 0 { return false }
-        let at = from + i
-        let ci = 0
-        let off = 0
-        while off < at {
-            off = off + utf8_len_ch(str.char_at(line, ci))
-            ci = ci + 1
+        let ci = from + i
+        if byte_units() {
+            // i is a byte offset into rest; walk it back to chars.
+            ci = from
+            let off = 0
+            while off < i {
+                off = off + utf8_len_ch(str.char_at(line, ci))
+                ci = ci + 1
+            }
         }
         let before_word = false
         if ci > 0 { before_word = is_word_ch(str.char_at(line, ci - 1)) }
         let after_word = is_word_ch(str.char_at(line, ci + sym_chars))
         if before_word != first_word && after_word != last_word { return true }
-        from = at + utf8_len_ch(str.char_at(line, ci))
+        from = ci + 1
     }
     return false
 }

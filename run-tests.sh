@@ -22,11 +22,12 @@ STREAMS="$ROOT/tests/fixtures/streams"
 echo "=== 1. Capability audit on src/cli.crush ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$ROOT/src" -L "$TEXT_SRC" "$ROOT/src/cli.crush")"
 echo "$CAPS_OUT"
-if ! echo "$CAPS_OUT" | grep -qF "    --fs: fs.exists, fs.is_file, fs.list, fs.read"; then
-    echo "FAIL: cli.crush must need exactly --fs: fs.exists, fs.is_file, fs.list, fs.read"
+# 0.13.0 audit prints "--fs:", 0.15.x prints "--fs-read-only:"; caps identical.
+if ! echo "$CAPS_OUT" | grep -qE "^    --fs(-read-only)?: fs\.exists, fs\.is_file, fs\.list, fs\.read$"; then
+    echo "FAIL: cli.crush must need exactly fs.exists, fs.is_file, fs.list, fs.read"
     exit 1
 fi
-echo "OK: needs exactly --fs: fs.exists, fs.is_file, fs.list, fs.read"
+echo "OK: needs exactly fs.exists, fs.is_file, fs.list, fs.read"
 
 echo ""
 echo "=== 2. crush-test suite ==="

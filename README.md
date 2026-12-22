@@ -6,7 +6,7 @@ Crush programs. A library capsule implementing the
 (11 core intents + 10 code-pack intents) in Crush itself, so runes are
 runnable code without leaving the language.
 
-Status: **v0.1.0** — first release; capsules registry entry proposed
+Status: **v0.1.1** — dual-compatible string units (byte units on 0.13.0, char units on 0.14+), verified on both
 as `runes`.
 
 ## Examples
@@ -79,6 +79,17 @@ matching upstream defaults.
 Exactly `--fs: fs.exists, fs.is_file, fs.list, fs.read` (audited in
 `run-tests.sh`). Depends on the `text` capsule (regex) — zero caps.
 No writes, no network, no processes.
+
+## String units: dual compatibility
+
+Crush 0.13.0 indexes strings by bytes (`len` / `str.index_of` /
+`str.substring`) while `str.char_at` counts chars. crush-ast's
+Unreleased changelog switches those to char units. This capsule
+probes the host at runtime (`len` of a known 2-byte char) and
+routes the few unit-mixing sites through char-level helpers, so
+behavior — including the upstream 200-**byte** line clip and the
+2 MiB file limit, both kept in bytes — is identical on either.
+No version sniffing, and no `str.byte_len` (absent on 0.13.0).
 
 ## Known divergences from upstream
 
